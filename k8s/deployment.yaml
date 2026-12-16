@@ -1,0 +1,56 @@
+# Internal candidate only. Replace image placeholder with approved immutable ACR digest.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloud-hopper
+  namespace: cloud-hopper-lab
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cloud-hopper
+  template:
+    metadata:
+      labels:
+        app: cloud-hopper
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: web
+          image: REPLACE_WITH_APPROVED_ACR_IMAGE_DIGEST
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 80
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 80
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloud-hopper
+  namespace: cloud-hopper-lab
+spec:
+  type: ClusterIP
+  selector:
+    app: cloud-hopper
+  ports:
+    - port: 80
+      targetPort: 80
