@@ -346,6 +346,184 @@ The companion manifest defines a Deployment with two replicas, resource requests
 
 In a second terminal on the same machine, run curl -fsS <http://127.0.0.1:8082/healthz> and open <http://127.0.0.1:8082/> in a browser. Expect two ready replicas, service endpoints, and a playable game. Port-forwarding verifies access through a tunnel to a backing pod. To check the Service DNS and routing from the cluster, also run kubectl -n "\$NS" exec deployment/cloud-hopper -- wget -qO- http://cloud-hopper/healthz. The independent live result for the two-replica manifest remains open. The verified result above was the imperative smoke test.
 
+## Publish the AKS game on a public hostname
+
+After the AKS rollout, use port-forwarding as a diagnostic, then choose **one** public path below. Each path ends with a browser-playable address that resolves on the public internet. The lab deploys an anonymous static game. Keep credentials and private data out of the image and use a disposable subscription or sandbox.
+
+| Path | Public URL | Choose it when | Design boundary |
+| --- | --- | --- | --- |
+| Good — AKS Standard Load Balancer | Azure Public IP DNS name over HTTP | You need the simplest public endpoint for a short demo | Layer 4 forwarding. The Service and load balancer do not terminate TLS or route by HTTP path. |
+| Better — Application Gateway v2 | Azure Public IP DNS name over HTTP in this lab | You need a regional Layer 7 entry point, centralized routing and an internal AKS backend | Standard_v2 for the lab. Use an owned domain and certificate for HTTPS. Evaluate WAF_v2 if you need inspection. |
+| Best fit for global delivery — Azure Front Door | Azure-generated endpoint over HTTPS | You need a global edge, managed public TLS, or a path to multi-region delivery | Standard in this lab. The origin remains publicly reachable over HTTP. Use HTTPS to the origin and restrict origin access before using this pattern for production. |
+
+“Best” depends on the requirement. Front Door adds cost and global edge features. An Application Gateway is often the better fit when the workload and audience are regional, and a public load balancer is the quickest test for a disposable demo. Azure Front Door and Application Gateway can be layered when both global edge and regional ingress are needed.
+
+### Before exposing the workload
+
+Finish the AKS deployment and check that the cloud-hopper pods are Ready. These commands assume the namespace and labels from the Engineering lab. Keep the existing ClusterIP Service for internal access. Commands labeled **Either shell** work in Bash or PowerShell 7.4+. Run the matching variable block and use the same shell session throughout.
+
+**Either shell**
+
+```text
+kubectl config current-context
+kubectl -n cloud-hopper-lab get pods -l app=cloud-hopper
+kubectl -n cloud-hopper-lab get svc cloud-hopper
+az account show --query '{name:name,id:id}' -o table
+```
+
+The operator needs permission to create the Azure networking resources for the selected path and apply Services in the lab namespace. The AKS cluster identity reconciles load balancer resources. The kubelet identity still pulls the pinned image from ACR. These responsibilities are separate from public HTTP access.
+
+### Good — public AKS load balancer
+
+![Public load balancer data path](engineering-public-load-balancer.png)
+
+Create a disposable public Service. Replace the DNS label with a location-unique lowercase value. This second Service selects the same game pods.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloud-hopper-public
+  namespace: cloud-hopper-lab
+  annotations:
+    service.beta.kubernetes.io/azure-dns-label-name: REPLACE-WITH-UNIQUE-LABEL
+spec:
+  type: LoadBalancer
+  selector:
+    app: cloud-hopper
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+```
+
+Save as **cloud-hopper-public.yaml**.
+
+**Either shell**
+
+```text
+kubectl apply -f cloud-hopper-public.yaml
+kubectl -n cloud-hopper-lab get svc cloud-hopper-public -w
+```
+
+Press Ctrl+C when an external IP appears. In Azure Portal, open the AKS cluster's managed node resource group. Find the Public IP resource with that address and copy its DNS name. Alternatively, run the first command below, then replace the placeholder in the assignment with its output and list the Public IP resources. Match the IP explicitly.
+
+```text
+az aks show -g "$ENGINEERING_RG" -n "$AKS" --query nodeResourceGroup -o tsv
+```
+
+**Bash**
+
+```bash
+NODE_RG='<AKS node resource group>'
+```
+
+**PowerShell**
+
+```powershell
+$NODE_RG = '<AKS node resource group>'
+```
+
+**Either shell**
+
+```text
+az network public-ip list -g "$NODE_RG" --query '[].{ip:ipAddress,fqdn:dnsSettings.fqdn}' -o table
+```
+
+Open **http://YOUR-PUBLIC-IP-FQDN/** from a browser outside the cluster, then check **/healthz** and play a round. The HTTP-only endpoint is for the demo. The allocated IP and its DNS label are tied to the Public IP resource. Use a separately managed static IP and DNS record if you need endpoint stability across Service recreation.
+
+### Better — regional Application Gateway with an internal AKS Service
+
+![Regional Application Gateway data path](engineering-public-app-gateway.png)
+
+Use a public Application Gateway Standard_v2 frontend and an internal AKS load balancer as the gateway backend. This is an Azure-managed Layer 7 proxy with an explicitly configured backend pool. It works without installing a Kubernetes ingress controller. For a larger Kubernetes estate, evaluate Application Gateway for Containers with Gateway API, or an ingress controller appropriate to your platform. Those use Kubernetes resources for routing and have their own prerequisites. The steps here use classic Application Gateway v2.
+
+Create a Service named **cloud-hopper-internal** using the previous YAML as a template. Replace the DNS annotation with the following annotation and retain type LoadBalancer, the same selector, and port 80.
+
+```yaml
+service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+```
+
+**Either shell**
+
+```text
+kubectl apply -f cloud-hopper-internal.yaml
+kubectl -n cloud-hopper-lab get svc cloud-hopper-internal -w
+```
+
+Stop watching after the private frontend IP appears. Use an approved, empty, dedicated Application Gateway subnet in the same VNet as the AKS internal load balancer for this exercise. Reserve suitable address space, commonly /24 for v2, and follow your networking and routing policy. If using an AKS-created network, confirm you are allowed to add a subnet. The subnet must be different from the AKS node subnet. Obtain its full resource ID from Azure Portal. The gateway Public IP and gateway must use the same region. Set the three placeholders below before running the Azure commands.
+
+**Bash**
+
+```bash
+GW_SUBNET_ID='<dedicated Application Gateway subnet resource ID>'
+ILB_IP='<internal Service frontend IP>'
+GW_DNS_LABEL='<unique regional DNS label>'
+```
+
+**PowerShell**
+
+```powershell
+$GW_SUBNET_ID = '<dedicated Application Gateway subnet resource ID>'
+$ILB_IP = '<internal Service frontend IP>'
+$GW_DNS_LABEL = '<unique regional DNS label>'
+```
+
+**Either shell**
+
+```text
+az network public-ip create -g "$ENGINEERING_RG" -n hopper-gw-ip -l "$REGION" --sku Standard --allocation-method Static --dns-name "$GW_DNS_LABEL"
+az network application-gateway create -g "$ENGINEERING_RG" -n hopper-gateway -l "$REGION" --sku Standard_v2 --capacity 1 --subnet "$GW_SUBNET_ID" --public-ip-address hopper-gw-ip --frontend-port 80 --http-settings-port 80 --http-settings-protocol Http --servers "$ILB_IP"
+az network application-gateway show-backend-health -g "$ENGINEERING_RG" -n hopper-gateway -o json
+az network public-ip show -g "$ENGINEERING_RG" -n hopper-gw-ip --query dnsSettings.fqdn -o tsv
+```
+
+Wait for a Healthy backend, then open **http://GATEWAY-FQDN/** and **/healthz** in your browser. If the backend is unhealthy, check Service endpoints and subnet-to-backend reachability. The gateway's default probe checks the application at the backend over HTTP. If the internal Service is recreated and its IP changes, update the gateway backend pool or reserve an approved static private IP for the Service design. For public production traffic, bind a certificate for your own DNS name and add an HTTPS listener. The default Azure DNS name does not provision that certificate.
+
+### Best fit for global delivery — Azure Front Door
+
+![Azure Front Door data path](engineering-public-front-door.png)
+
+Use the public LoadBalancer Service from the Good path as the origin for this exercise. Deploy an Azure Front Door Standard profile, origin group, and route. Front Door provides the internet-resolvable HTTPS endpoint. The route redirects browser HTTP to HTTPS and forwards from the edge to the lab origin over HTTP. The HTTP-only hop and directly accessible origin make this a lab configuration. Use HTTPS to a certificate-valid origin and limit access to your Front Door instance for a production design. Where supported, Front Door Premium with Private Link to an internal load balancer via a Private Link Service removes the public origin requirement.
+
+**Bash**
+
+```bash
+AFD_ENDPOINT='<globally unique endpoint name>'
+ORIGIN_FQDN='<public AKS load balancer DNS name without scheme>'
+```
+
+**PowerShell**
+
+```powershell
+$AFD_ENDPOINT = '<globally unique endpoint name>'
+$ORIGIN_FQDN = '<public AKS load balancer DNS name without scheme>'
+```
+
+**Either shell**
+
+```text
+az afd profile create -g "$ENGINEERING_RG" --profile-name hopper-edge --sku Standard_AzureFrontDoor
+az afd endpoint create -g "$ENGINEERING_RG" --profile-name hopper-edge --endpoint-name "$AFD_ENDPOINT" --enabled-state Enabled
+az afd origin-group create -g "$ENGINEERING_RG" --profile-name hopper-edge --origin-group-name hopper-origins --probe-request-type GET --probe-protocol Http --probe-path /healthz --probe-interval-in-seconds 30 --sample-size 4 --successful-samples-required 3 --additional-latency-in-milliseconds 50
+az afd origin create -g "$ENGINEERING_RG" --profile-name hopper-edge --origin-group-name hopper-origins --origin-name aks-origin --host-name "$ORIGIN_FQDN" --origin-host-header "$ORIGIN_FQDN" --http-port 80 --https-port 443 --priority 1 --weight 1000 --enabled-state Enabled
+az afd route create -g "$ENGINEERING_RG" --profile-name hopper-edge --endpoint-name "$AFD_ENDPOINT" --route-name hopper-route --origin-group hopper-origins --supported-protocols Http Https --forwarding-protocol HttpOnly --https-redirect Enabled --link-to-default-domain Enabled
+az afd endpoint show -g "$ENGINEERING_RG" --profile-name hopper-edge --endpoint-name "$AFD_ENDPOINT" --query hostName -o tsv
+```
+
+Allow time for deployment and global propagation. Visit **https://FRONT-DOOR-FQDN/** and **/healthz**. Verify that HTTP redirects to HTTPS, the game plays, and the page and assets load from the Front Door hostname. With a single origin, Front Door gives you an edge endpoint. Regional failover requires additional healthy origins and a test of the routing policy. For production with public origins, use origin-side network controls and validate the Front Door instance ID at a Layer 7 component that can inspect the header.
+
+### Verify and clean up
+
+Test from a browser that has no active kubectl port-forward. Record the hostname, protocol, status of /healthz and game assets, and a successful game round. For HTTPS, verify the browser trusts the certificate. For regional or edge routing, also check backend health and consider what happens when the pods stop responding.
+
+Remove the public entry point when done. For Front Door, delete the dedicated profile before deleting its origin Service. For Application Gateway, delete the dedicated gateway before its Public IP and the internal backend Service. Remove a dedicated subnet only after confirming no other resources use it. For the native load balancer, delete the public Service and verify Azure removed the associated frontend. Check your lab resource groups and cost after cleanup.
+
+- [AKS public load balancer and DNS label](https://learn.microsoft.com/azure/aks/static-ip)
+- [Application Gateway Azure CLI quickstart](https://learn.microsoft.com/azure/application-gateway/quick-create-cli)
+- [Azure Front Door Azure CLI quickstart](https://learn.microsoft.com/azure/frontdoor/create-front-door-cli)
+- [Secure Azure Front Door origins](https://learn.microsoft.com/azure/frontdoor/origin-security)
+
 ## 6. Verify CI and plan passwordless deployment
 
 GitHub Actions OIDC and managed identity solve two different authentication problems. OIDC lets a GitHub job present a short-lived token to Azure under a federated trust whose issuer, audience, and subject match the workflow. The runtime’s managed identity pulls the image from ACR after deployment. Keeping those principals separate limits what each can do and helps you identify which trust to inspect when a deployment fails. A GitHub-issued token is one checkpoint. Successful exchange, authorization, deployment, and rollback each require separate evidence.
