@@ -477,11 +477,15 @@ The operator needs permission to create the Azure networking resources for the s
 
 ### Good — public AKS load balancer
 
+**Use HTTP on port 80.** Paste the full URL, including http://, directly into the browser address bar. A bare hostname may be tried as HTTPS. This lab Service has no HTTPS listener on port 443, so an https:// URL may time out even when the pods are ready. Verify the address bar still shows http://, then open the game and /healthz. If the browser requires HTTPS, use the Front Door exercise.
+
 ![Public load balancer data path](engineering-public-load-balancer.png)
 
 **Trace the request.** Azure Public IP provides DNS, and the load balancer provides Layer 4 forwarding. Kubernetes needs ready endpoints behind the Service. If DNS resolves but the game fails, check the Service endpoints and load balancer health. The operator applies the Service, the AKS cluster identity reconciles Azure networking, and the kubelet identity pulls from ACR. Browser access is anonymous HTTP.
 
-Create a disposable public Service. Replace the DNS label with a location-unique lowercase value. This second Service selects the same game pods.
+**Create the manifest in your Engineering checkout.** From the terminal you have been using for the lab, open the folder that contains both the k8s and labs directories. That is the Engineering repository root, typically named cloud-hopper-cloud-engineering. In VS Code, use **File → Open Folder** to open that folder. In Explorer, select **New File** at the root, enter **cloud-hopper-public.yaml**, and paste the YAML below. This is a new lab file you create. Leave k8s/deployment.yaml in place so the existing ClusterIP Service remains available.
+
+Before saving, replace REPLACE-WITH-UNIQUE-LABEL with a lowercase DNS label unique in your Azure region, such as cloud-hopper-mk-4827 if available. Leave the indentation, namespace, selector, and port settings as shown. The new LoadBalancer Service selects the existing game pods and gives them a separate public frontend.
 
 ```yaml
 apiVersion: v1
@@ -501,11 +505,12 @@ spec:
       targetPort: 80
 ```
 
-Save as **cloud-hopper-public.yaml**.
+Save the file, then return to the terminal at the Engineering repository root. If kubectl says the file does not exist, confirm the editor saved it as cloud-hopper-public.yaml and that you are running the command from the same folder. The dry run validates the manifest against the cluster before creating the public Service.
 
 **Either shell**
 
 ```text
+kubectl apply -f cloud-hopper-public.yaml --dry-run=server
 kubectl apply -f cloud-hopper-public.yaml
 kubectl -n cloud-hopper-lab get svc cloud-hopper-public -w
 ```
@@ -538,21 +543,40 @@ Open **http://YOUR-PUBLIC-IP-FQDN/** from a browser outside the cluster, then ch
 
 ### Better — regional Application Gateway with an internal AKS Service
 
+**Use HTTP for the gateway lab.** Paste the full http:// URL into the browser. This gateway has an HTTP listener on port 80. An https:// URL may time out until you configure an HTTPS listener with a certificate that matches your domain.
+
 ![Regional Application Gateway data path](engineering-public-app-gateway.png)
 
 **Trace the request.** The public IP leads to a gateway listener in its dedicated subnet. The gateway probes and forwards to the private frontend of the internal AKS Service. Check backend health to tell an operational public listener apart from a reachable backend. The operator needs gateway deployment and subnet-join permission. The AKS cluster identity reconciles the internal load balancer. Browser and backend traffic use HTTP in the lab. Configure TLS at the listener and HTTPS backend settings with certificate validation when both hops require encryption.
 
 Use a public Application Gateway Standard_v2 frontend and an internal AKS load balancer as the gateway backend. This is an Azure-managed Layer 7 proxy with an explicitly configured backend pool. It works without installing a Kubernetes ingress controller. For a larger Kubernetes estate, evaluate Application Gateway for Containers with Gateway API, or an ingress controller appropriate to your platform. Those use Kubernetes resources for routing and have their own prerequisites. The steps here use classic Application Gateway v2.
 
-Create a Service named **cloud-hopper-internal** using the previous YAML as a template. Replace the DNS annotation with the following annotation and retain type LoadBalancer, the same selector, and port 80.
+**Create a second manifest.** In the same Engineering repository root, create **cloud-hopper-internal.yaml** in VS Code and paste the complete YAML below. Save the file. This is a separate Service for Application Gateway's private backend. You can create it even if you skipped the public load balancer exercise. The internal annotation asks AKS to allocate a private frontend rather than a public IP.
 
 ```yaml
-service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloud-hopper-internal
+  namespace: cloud-hopper-lab
+  annotations:
+    service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+spec:
+  type: LoadBalancer
+  selector:
+    app: cloud-hopper
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
 ```
+
+Return to the terminal at the repository root. The dry run validates the manifest against the cluster before you create the Service.
 
 **Either shell**
 
 ```text
+kubectl apply -f cloud-hopper-internal.yaml --dry-run=server
 kubectl apply -f cloud-hopper-internal.yaml
 kubectl -n cloud-hopper-lab get svc cloud-hopper-internal -w
 ```
@@ -587,6 +611,8 @@ az network public-ip show -g "$ENGINEERING_RG" -n hopper-gw-ip --query dnsSettin
 Wait for a Healthy backend, then open **http://GATEWAY-FQDN/** and **/healthz** in your browser. If the backend is unhealthy, check Service endpoints and subnet-to-backend reachability. The gateway's default probe checks the application at the backend over HTTP. If the internal Service is recreated and its IP changes, update the gateway backend pool or reserve an approved static private IP for the Service design. For public production traffic, bind a certificate for your own DNS name and add an HTTPS listener. The default Azure DNS name does not provision that certificate.
 
 ### Best fit for global delivery — Azure Front Door
+
+**Use HTTPS for the Front Door hostname.** Open https:// followed by the Front Door endpoint hostname. Use http:// for direct verification of the AKS origin only. TLS terminates at Front Door in this exercise, and the edge forwards to the origin over HTTP.
 
 ![Azure Front Door data path](engineering-public-front-door.png)
 
