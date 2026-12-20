@@ -685,7 +685,7 @@ Wait until provisioning reports `Succeeded` and backend health reports `Healthy`
 
 Use the public LoadBalancer Service from the Good path as the origin for this exercise. Deploy an Azure Front Door Standard profile, origin group, and route. Front Door provides the internet-resolvable HTTPS endpoint. The route redirects browser HTTP to HTTPS and forwards from the edge to the lab origin over HTTP. The HTTP-only hop and directly accessible origin make this a lab configuration. Use HTTPS to a certificate-valid origin and limit access to your Front Door instance for a production design. Where supported, Front Door Premium with Private Link to an internal load balancer via a Private Link Service removes the public origin requirement.
 
-Run `az afd endpoint list -h` before creating resources. If the command is unavailable, install the extension with `az extension add --name front-door` and retry. If the shell cannot install it, switch to a workstation with the command available. Verify `http://ORIGIN_FQDN/healthz` returns `ok` before creating the profile.
+Run `az afd endpoint list -h` before creating resources. If the command is unavailable on Azure CLI 2.85.0 or newer, install the CDN extension with `az extension add --name cdn` and retry. If the shell cannot install it, switch to a workstation with the command available. Verify `http://ORIGIN_FQDN/healthz` returns `ok` before creating the profile.
 
 **Bash**
 
