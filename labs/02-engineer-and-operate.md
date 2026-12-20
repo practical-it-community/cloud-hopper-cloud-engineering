@@ -1,18 +1,173 @@
 # Cloud Hopper Engineering lab
 
-Use this guide with the Engineering repository and its Kubernetes manifests. Start in the root of your checkout.
+## Start here: choose your route
+
+This intermediate lab assumes you can use a shell and read a Kubernetes manifest. You'll take one pinned container image through ACI and AKS, then choose how to give players a public hostname. You'll learn to trace a failed image pull, tell Kubernetes readiness apart from public reachability, and identify which Azure resource owns each part of the request path.
+
+| Your starting point | What to download | Registry and image |
+| --- | --- | --- |
+| **A — Continue from the Developer lab.** You can still access its dedicated ACR and recorded Cloud Hopper digest. | Clone **Engineering** once. | Read the existing image from the **Developer** resource group. |
+| **B — Start here.** You skipped the Developer lab, deleted its resources, or no longer have the image digest. | Clone **Engineering** and **Developer source** as sibling folders. | Build a fresh image in a new registry in the **Engineering** resource group. |
+
+Keep your working directory in the Engineering checkout. It contains the Kubernetes manifests. The Developer checkout, when needed, supplies the game and Dockerfile to ACR Tasks. It is only a build input. Standalone readers can complete the ACI and AKS exercises without deploying Azure Container Apps.
+
+## Prepare your workstation and Azure scope
+
+Install Git, Azure CLI, and kubectl. Use Bash or PowerShell 7.4+ and keep one shell session open. Run the clone from a parent folder you use for labs. If you prefer ZIPs, use **Code → Download ZIP** on the relevant GitHub repositories, extract into sibling folders, and open your shell in the Engineering folder. For Route B, use the extracted Developer path when setting SOURCE_DIR.
+
+**Either shell**
+
+```text
+git clone https://github.com/practical-it-community/cloud-hopper-cloud-engineering.git
+cd cloud-hopper-cloud-engineering
+az version
+kubectl version --client
+az account show --query '{name:name,id:id}' -o table
+```
+
+If Azure CLI has no active session, sign in with az login. If the listed subscription is wrong, select the approved lab subscription with az account set --subscription and verify it again. Use a disposable group, check regional compute quota and policy tags, and confirm you can create resources and assign scoped pull roles. For Route B, also check that your account can run ACR Tasks. Review the cost of AKS node compute and the optional public endpoint resources.
+
+These first variables describe **only the Engineering resource group**. Set the registry variables inside your chosen route.
+
+**Bash**
+
+```bash
+ENGINEERING_RG='<new engineering resource group>'
+REGION='eastus'
+```
+
+**PowerShell**
+
+```powershell
+$ENGINEERING_RG = '<new engineering resource group>'
+$REGION = 'eastus'
+```
+
+Run the first command and confirm it returns false before creating the group. Apply the tags required in your sandbox.
+
+```text
+az group exists -n "$ENGINEERING_RG"
+az group create -n "$ENGINEERING_RG" -l "$REGION" --tags project=cloud-hopper purpose=lab
+```
+
+## 1. Select or build the image
+
+### Route A — Reuse the Developer registry and digest
+
+**What and why.** Use the exact artifact you validated in the Developer lab. A tag such as 0.1.1 can be moved to another image. Using the recorded digest lets you compare ACI and AKS without introducing a rebuild. Enter the existing registry's short resource name and the full recorded digest. Verify it exists before proceeding. If it is unavailable, switch to Route B.
+
+**Bash**
+
+```bash
+ACR='<existing Developer ACR resource name>'
+DIGEST='<recorded sha256 digest>'
+```
+
+**PowerShell**
+
+```powershell
+$ACR = '<existing Developer ACR resource name>'
+$DIGEST = '<recorded sha256 digest>'
+```
+
+**Either shell**
+
+```text
+az acr show -n "$ACR" --query '{group:resourceGroup,sku:sku.name,mode:roleAssignmentMode}' -o table
+az acr repository show -n "$ACR" --image "cloud-hopper@$DIGEST" --query digest -o tsv
+```
+
+Expect the Developer resource group, registry-level RBAC, and the same digest you supplied. The ACI exercise changes the registry tier for its managed-identity pull. Reuse only a dedicated lab registry whose owner approves that change, or use Route B.
+
+### Route B — Build from source in a new Engineering registry
+
+**What and why.** Create a dedicated ACR in the Engineering group and use ACR Tasks to build remotely. This route needs the Developer source checkout, no previous Azure resources, and no local Docker engine. The registry starts on Basic with its admin account disabled. Registry-level RBAC lets the ACI and AKS exercises grant AcrPull to their separate runtime identities.
+
+From the Engineering checkout, clone the Developer source beside it. If you already extracted the ZIP, skip the clone and set SOURCE_DIR to the folder containing the Dockerfile. Review the build context and .dockerignore before submitting it.
+
+```text
+git clone https://github.com/practical-it-community/cloud-hopper-developer.git ../cloud-hopper-developer
+```
+
+**Bash**
+
+```bash
+ACR='<new globally unique lowercase alphanumeric name>'
+SOURCE_DIR='../cloud-hopper-developer'
+az acr create -g "$ENGINEERING_RG" -n "$ACR" --sku Basic --admin-enabled false --role-assignment-mode rbac &&
+az acr build -r "$ACR" -t cloud-hopper:engineering-lab --platform linux/amd64 "$SOURCE_DIR" &&
+DIGEST=$(az acr repository show -n "$ACR" --image cloud-hopper:engineering-lab --query digest -o tsv)
+```
+
+**PowerShell**
+
+```powershell
+$ACR = '<new globally unique lowercase alphanumeric name>'
+$SOURCE_DIR = '../cloud-hopper-developer'
+az acr create -g "$ENGINEERING_RG" -n "$ACR" --sku Basic --admin-enabled false --role-assignment-mode rbac
+if ($LASTEXITCODE -ne 0) { throw 'Registry creation failed' }
+az acr build -r "$ACR" -t cloud-hopper:engineering-lab --platform linux/amd64 "$SOURCE_DIR"
+if ($LASTEXITCODE -ne 0) { throw 'ACR build failed' }
+$DIGEST = az acr repository show -n "$ACR" --image cloud-hopper:engineering-lab --query digest -o tsv
+if ($LASTEXITCODE -ne 0 -or !$DIGEST) { throw 'Could not resolve the built image digest' }
+```
+
+Check the build completed and record its digest. The new digest may differ from the Developer lab's image. Use the same new digest for the rest of this lab.
+
+### Checkpoint — both routes rejoin here
+
+**What and why.** Resolve the registry resource ID for Azure role assignments and the registry login server for the immutable image reference. These are different identifiers. A successful lookup proves the image exists and that your operator identity can inspect it. The next steps will grant pull access to the runtime identities.
+
+**Bash**
+
+```bash
+unset IMAGE
+if [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] &&
+   SERVER=$(az acr show -n "$ACR" --query loginServer -o tsv) &&
+   ACR_ID=$(az acr show -n "$ACR" --query id -o tsv) &&
+   az acr repository show -n "$ACR" --image "cloud-hopper@$DIGEST" --query digest -o tsv &&
+   [[ -n "$SERVER" && -n "$ACR_ID" ]]; then
+  IMAGE="$SERVER/cloud-hopper@$DIGEST"
+  printf '%s\n' "$IMAGE"
+else
+  printf '%s\n' 'Stop: verify the registry and image digest before continuing.' >&2
+fi
+```
+
+**PowerShell**
+
+```powershell
+Remove-Variable IMAGE -ErrorAction SilentlyContinue
+if ($DIGEST -notmatch '^sha256:[a-f0-9]{64}$') { throw 'Expected a full sha256 digest' }
+$SERVER = az acr show -n "$ACR" --query loginServer -o tsv
+if ($LASTEXITCODE -ne 0 -or !$SERVER) { throw 'Could not resolve the registry login server' }
+$ACR_ID = az acr show -n "$ACR" --query id -o tsv
+if ($LASTEXITCODE -ne 0 -or !$ACR_ID) { throw 'Could not resolve the registry resource ID' }
+az acr repository show -n "$ACR" --image "cloud-hopper@$DIGEST" --query digest -o tsv
+if ($LASTEXITCODE -ne 0) { throw 'This digest was not found in the registry' }
+$IMAGE = "$SERVER/cloud-hopper@$DIGEST"
+$IMAGE
+```
+
+Continue when IMAGE prints as a registry hostname followed by /cloud-hopper@sha256: and the full digest. Keep ENGINEERING_RG, REGION, ACR, ACR_ID, and IMAGE available in this session.
 
 ## Architecture walkthrough
 
-Read these views from left to right. Each row traces one interaction. Repeated resource names refer to the same logical resource within the view.
+Use the first two maps to locate resources for your chosen route. The remaining views explain the shared traffic and identity patterns. Repeated resource names refer to the same logical resource within the view.
 
-### What you should see in Azure
+### Route A topology — reuse the Developer registry
 
 The map shows the reuse path. With a new registry, ACR sits in the Engineering resource group. The Developer group and its ACA app are optional for the standalone ACI and AKS exercises.
 
 ![Azure subscription with Developer and Engineering resource groups plus the AKS-managed node resource group. The map shows public ACA ingress, shared ACR, an isolated ACI container group and identity, AKS control plane, system node pool and Kubernetes workload.](engineering-deployment.png)
 
 Locate the Developer group for the shared registry and public Container Apps baseline. The Engineering group holds the ACI group, its user-assigned pull identity, and the AKS cluster. AKS creates an associated node resource group for infrastructure such as the system pool’s VM scale set. In Kubernetes, examine the workload namespace, Deployment, pods, and the ClusterIP Service in the follow-on manifest. ACI and the AKS kubelet use separate identities to pull the same ACR image. The player reaches ACA over HTTPS. The operator reaches the ACI management surface and uses kubectl for the AKS workload. The lab uses an internal Service rather than public AKS application ingress.
+
+### Route B topology — build in the Engineering group
+
+![Standalone Engineering deployment and registry pull paths](engineering-standalone.png)
+
+On this route, the Engineering group owns ACR, ACI, the ACI pull identity, and the AKS cluster resource. Azure places the AKS node infrastructure in the associated managed node resource group. The Developer group and ACA remain optional.
 
 ### System context
 
@@ -52,120 +207,6 @@ ACI uses its attached user-assigned identity for the registry pull. AKS uses its
 
 - [Kubernetes port forwarding](https://kubernetes.io/docs/tasks/access-application-cluster/port-forward-access-application-cluster/)
 
-## Prerequisites
-
-Use an approved Azure sandbox, Git, Azure CLI, and kubectl. Choose Bash or PowerShell 7.4+ and use one shell session throughout. Sign in and check the active subscription before provisioning.
-
-## 1. Prepare the registry and pin the image
-
-Start here even if you skipped or cleaned up the Developer lab. Use a dedicated engineering resource group. Check your sandbox, naming and tag policy, role-assignment permissions, ACR Tasks permissions and quota, and the cost of the Premium registry tier used during ACI validation.
-
-**Bash or PowerShell**
-
-    az account show --query '{name:name,id:id}' -o table
-
-**Bash**
-
-    ENGINEERING_RG='<new engineering lab group>'
-    REGION='eastus'
-    ACR='<existing or new globally unique registry name>'
-    TAG='0.1.1'
-
-**PowerShell**
-
-    $ENGINEERING_RG = '<new engineering lab group>'
-    $REGION = 'eastus'
-    $ACR = '<existing or new globally unique registry name>'
-    $TAG = '0.1.1'
-
-Confirm that the group name is unused before creating it. Add any tags required by your organization.
-
-**Bash or PowerShell**
-
-    az group exists -n "$ENGINEERING_RG"
-    az group create -n "$ENGINEERING_RG" -l "$REGION" --tags project=cloud-hopper purpose=lab
-
-### Option A: Reuse the Developer lab registry
-
-Use this path if you kept the registry and the Cloud Hopper image. Set `ACR` to the registry resource name, without the login-server suffix, and `TAG` to your published version. Confirm this is your dedicated lab registry and uses registry-level RBAC. If it or the image was deleted, use Option B.
-
-**Bash or PowerShell**
-
-    az acr show -n "$ACR" --query '{sku:sku.name,mode:roleAssignmentMode}' -o table
-    az acr repository show -n "$ACR" --image "cloud-hopper:$TAG" --query digest -o tsv
-
-### Option B: Create a registry and build the image
-
-Use a globally unique lowercase alphanumeric registry name. Clone the [Developer source repository](https://github.com/practical-it-community/cloud-hopper-developer) or download its ZIP and extract it. Set `SOURCE_DIR` to the directory containing its Dockerfile. Keep your current directory at the Engineering checkout so later manifest commands work. ACR Tasks builds remotely, so you do not need a local Docker engine. The new registry starts on Basic with the admin account disabled and registry-level RBAC selected. The ACI section covers the temporary Premium upgrade.
-
-**Bash or PowerShell**
-
-    git clone https://github.com/practical-it-community/cloud-hopper-developer.git
-
-**Bash**
-
-    SOURCE_DIR='<path to the cloud-hopper-developer checkout>'
-    az acr create -g "$ENGINEERING_RG" -n "$ACR" --sku Basic --admin-enabled false --role-assignment-mode rbac &&
-    az acr build -r "$ACR" -t "cloud-hopper:$TAG" --platform linux/amd64 "$SOURCE_DIR"
-
-**PowerShell**
-
-    $SOURCE_DIR = '<path to the cloud-hopper-developer checkout>'
-    az acr create -g "$ENGINEERING_RG" -n "$ACR" --sku Basic --admin-enabled false --role-assignment-mode rbac
-    if ($LASTEXITCODE -ne 0) { throw 'Registry creation failed' }
-    az acr build -r "$ACR" -t "cloud-hopper:$TAG" --platform linux/amd64 "$SOURCE_DIR"
-    if ($LASTEXITCODE -ne 0) { throw 'ACR build failed' }
-
-### Resolve the image digest for either path
-
-Continue only when you have a complete image reference. When reusing the Developer build, compare the digest with your original record. If the tag has moved, use the original digest after verifying it is still in ACR. When building a fresh image, record the new digest and use it throughout this lab. It may differ from the earlier build.
-
-**Bash**
-
-    if SERVER=$(az acr show -n "$ACR" --query loginServer -o tsv) &&
-       ACR_ID=$(az acr show -n "$ACR" --query id -o tsv) &&
-       DIGEST=$(az acr repository show -n "$ACR" --image "cloud-hopper:$TAG" --query digest -o tsv) &&
-       [[ -n "$SERVER" && -n "$ACR_ID" && "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-      IMAGE="$SERVER/cloud-hopper@$DIGEST"
-      printf '%s\n' "$IMAGE"
-    else
-      unset IMAGE
-      printf '%s\n' 'Registry or image missing. Check your subscription, registry name, and tag before continuing.' >&2
-    fi
-
-**PowerShell**
-
-    Remove-Variable IMAGE -ErrorAction SilentlyContinue
-    $SERVER = az acr show -n "$ACR" --query loginServer -o tsv
-    if ($LASTEXITCODE -ne 0 -or !$SERVER) { throw 'Registry not found or inaccessible. Check the subscription and registry name.' }
-    $ACR_ID = az acr show -n "$ACR" --query id -o tsv
-    if ($LASTEXITCODE -ne 0 -or !$ACR_ID) { throw 'Cannot resolve registry resource ID' }
-    $DIGEST = az acr repository show -n "$ACR" --image "cloud-hopper:$TAG" --query digest -o tsv
-    if ($LASTEXITCODE -ne 0 -or $DIGEST -notmatch '^sha256:[a-f0-9]{64}
-    s,n=re.subn(r']*>1\. Identify the exact image and scope.*?(?=]*>2\. Run the container in ACI)',lambda _:section+'\n',s,flags=re.S)
-    assert n==1,'HTML section'
-    note='The map shows the reuse path. With a new registry, ACR sits in the Engineering resource group. The Developer group and its ACA app are optional for the standalone ACI and AKS exercises.'
-    s=s.replace('What you should see in Azure','What you should see in Azure'+note+'')
-    def clean(x):
-     x=re.sub(r'Keep the (?:the )?Developer tutorial registry and its exact image digest\..*?companion source repository first\.', 'Reuse the Developer registry and image if available, or build the image in a new registry using the Developer source checkout. Both paths start below.',x)
-     return x.replace("You'll reuse an existing image or build a fresh one","You'll reuse an existing image or build a fresh one").replace("You'll reuse an existing image or build a fresh one","You'll reuse an existing image or build a fresh one").replace('the Developer tutorial','the Developer tutorial')
-    portable=subprocess.run(['pandoc','-f','html','-t','gfm','--wrap=none'],input=section,text=True,encoding='utf8',stdout=subprocess.PIPE,check=True).stdout
-    t,n=re.subn(r'(?m)^## 1[.\\]+.*?\n(?s:.*?)(?=^## 2[.\\]+)',lambda _:portable+'\n',t)
-    if n!=1:
-     raise ValueError([line for line in t.splitlines() if line.startswith('##')][:20])
-    t=t.replace('### What you should see in Azure','### What you should see in Azure\n\n'+note,1)
-    p.write_text(clean(s),encoding='utf8')
-    m.write_text(clean(t),encoding='utf8')
-    with zipfile.ZipFile('Cloud-Hopper-Publication.zip','w',zipfile.ZIP_DEFLATED) as z:
-     for f in sorted(r.rglob('*')):
-      if f.is_file() and f.suffix in {'.png','.jpg','.html','.md'}: z.write(f,f.relative_to(r))
-    with zipfile.ZipFile('Cloud-Hopper-Publication.zip') as z:
-     assert z.testzip() is None and len(z.namelist())==20
-     assert z.read(p.name)==p.read_bytes()
-    print('Verified engineering publication and ZIP')
-    ) { throw 'Image not found. Confirm the build succeeded and the tag exists.' }
-    $IMAGE = "$SERVER/cloud-hopper@$DIGEST"
-    $IMAGE
 
 ## 2. Run the container in ACI
 
@@ -230,7 +271,7 @@ The lab reached Succeeded / Running, and NGINX logged its startup. Check an inte
     wget -qO- http://127.0.0.1/healthz
     exit
 
-Expect ok. The internal HTTP result remained unverified in the recorded ACI run. If the group stays in Waiting, look at the container-level event messages before retrying. A failed pull points you toward image reference, identity propagation, registry networking, or role scope. When done, stop ACI and verify its state. Restore Basic only for the dedicated registry after confirming the lab needs no Premium features.
+Expect ok. The internal HTTP result remained unverified in the recorded ACI run. If the group stays in Waiting, look at the container-level event messages before retrying. A failed pull points you toward image reference, identity propagation, registry networking, or role scope. When done, stop ACI and verify its state. Restore the original registry tier only if you changed it for the lab and confirmed that dependent workloads need no Premium features.
 
 **Bash**
 
@@ -243,6 +284,12 @@ Expect ok. The internal HTTP result remained unverified in the recorded ACI run.
     az container stop -g "$ENGINEERING_RG" -n "$ACI"
     az container show -g "$ENGINEERING_RG" -n "$ACI" --query instanceView.state -o tsv
     az acr update -n "$ACR" --sku Basic
+
+If your dedicated registry started on Basic and no dependent workloads need Premium, restore Basic separately.
+
+```text
+az acr update -n "$ACR" --sku Basic
+```
 
 ## 3. Provision AKS and fix the node-pool policy failure
 
@@ -377,6 +424,8 @@ The operator needs permission to create the Azure networking resources for the s
 
 ![Public load balancer data path](engineering-public-load-balancer.png)
 
+**Trace the request.** Azure Public IP provides DNS, and the load balancer provides Layer 4 forwarding. Kubernetes needs ready endpoints behind the Service. If DNS resolves but the game fails, check the Service endpoints and load balancer health. The operator applies the Service, the AKS cluster identity reconciles Azure networking, and the kubelet identity pulls from ACR. Browser access is anonymous HTTP.
+
 Create a disposable public Service. Replace the DNS label with a location-unique lowercase value. This second Service selects the same game pods.
 
 ```yaml
@@ -436,6 +485,8 @@ Open **http://YOUR-PUBLIC-IP-FQDN/** from a browser outside the cluster, then ch
 
 ![Regional Application Gateway data path](engineering-public-app-gateway.png)
 
+**Trace the request.** The public IP leads to a gateway listener in its dedicated subnet. The gateway probes and forwards to the private frontend of the internal AKS Service. Check backend health to tell an operational public listener apart from a reachable backend. The operator needs gateway deployment and subnet-join permission. The AKS cluster identity reconciles the internal load balancer. Browser and backend traffic use HTTP in the lab. Configure TLS at the listener and HTTPS backend settings with certificate validation when both hops require encryption.
+
 Use a public Application Gateway Standard_v2 frontend and an internal AKS load balancer as the gateway backend. This is an Azure-managed Layer 7 proxy with an explicitly configured backend pool. It works without installing a Kubernetes ingress controller. For a larger Kubernetes estate, evaluate Application Gateway for Containers with Gateway API, or an ingress controller appropriate to your platform. Those use Kubernetes resources for routing and have their own prerequisites. The steps here use classic Application Gateway v2.
 
 Create a Service named **cloud-hopper-internal** using the previous YAML as a template. Replace the DNS annotation with the following annotation and retain type LoadBalancer, the same selector, and port 80.
@@ -483,6 +534,8 @@ Wait for a Healthy backend, then open **http://GATEWAY-FQDN/** and **/healthz** 
 ### Best fit for global delivery — Azure Front Door
 
 ![Azure Front Door data path](engineering-public-front-door.png)
+
+**Trace the request.** Front Door terminates browser TLS, selects the route and origin group, and forwards over HTTP to the AKS public load balancer. Compare origin and edge results to isolate routing, health-probe, and propagation problems. The operator configures the global profile, and AKS manages the origin load balancer. The lab origin is still publicly reachable. Production needs HTTPS plus origin access controls or a supported private origin design.
 
 Use the public LoadBalancer Service from the Good path as the origin for this exercise. Deploy an Azure Front Door Standard profile, origin group, and route. Front Door provides the internet-resolvable HTTPS endpoint. The route redirects browser HTTP to HTTPS and forwards from the edge to the lab origin over HTTP. The HTTP-only hop and directly accessible origin make this a lab configuration. Use HTTPS to a certificate-valid origin and limit access to your Front Door instance for a production design. Where supported, Front Door Premium with Private Link to an internal load balancer via a Private Link Service removes the public origin requirement.
 
@@ -553,7 +606,7 @@ Make the hosting decision based on the work you can support. For the public game
     az aks show -g "$ENGINEERING_RG" -n "$AKS" --query '{provisioning:provisioningState,power:powerState.code}' -o table
     az resource list -g "$ENGINEERING_RG" -o table
 
-Azure confirmed Succeeded / Stopped for the lab cluster. A stopped cluster can leave disks and networking deployed. Compare both lab groups with Cost Management, including lingering registry, storage, network, and monitoring charges. Review resource ownership before teardown, then verify deletion and check for remaining costs. Final cost and teardown evidence were still open.
+Azure confirmed Succeeded / Stopped for the lab cluster. A stopped cluster can leave disks and networking deployed. Review the resource groups used by your route in Cost Management, including lingering registry, storage, network, and monitoring charges. Review resource ownership before teardown, then verify deletion and check for remaining costs. Final cost and teardown evidence were still open.
 
 | Checkpoint | Recorded result |
 |----|----|
