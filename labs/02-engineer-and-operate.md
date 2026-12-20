@@ -338,27 +338,36 @@ The verified run used East US, the Free tier, and two Standard_D4s_v5 system nod
 
 Expect Succeeded and two Ready nodes. Verify the context before touching a workload. If the cluster creation is denied, inspect the policy assignment and evaluated resource, especially the managed node resource group. If pods later show ImagePullBackOff, inspect the pod events and verify the pull role is assigned to the kubelet identity at the registry scope.
 
-## 4. Reproduce the confirmed AKS smoke test
+## 4. Run an isolated AKS smoke test
 
-The one-replica smoke test limits the number of things that can go wrong. A rollout and in-pod HTTP request exercise scheduling, the image pull, startup, and the application listener. If the test fails, start with the pod events and work inward. Service routing comes in the next step.
+Start a single Pod named **cloud-hopper-smoke**. This verifies that AKS can pull the image and start NGINX before you create the Deployment and Services. The smoke Pod has its own label, so it stays out of the game Services in Step 5.
 
 **Bash**
 
-    NS='cloud-hopper-lab'
-    kubectl create namespace "$NS"
-    kubectl -n "$NS" create deployment cloud-hopper --image="$IMAGE"
-    kubectl -n "$NS" rollout status deployment/cloud-hopper --timeout=180s
-    kubectl -n "$NS" exec deployment/cloud-hopper -- wget -qO- http://127.0.0.1/healthz
+```bash
+NS='cloud-hopper-lab'
+```
 
 **PowerShell**
 
-    $NS = 'cloud-hopper-lab'
-    kubectl create namespace "$NS"
-    kubectl -n "$NS" create deployment cloud-hopper --image="$IMAGE"
-    kubectl -n "$NS" rollout status deployment/cloud-hopper --timeout=180s
-    kubectl -n "$NS" exec deployment/cloud-hopper -- wget -qO- http://127.0.0.1/healthz
+```powershell
+$NS = 'cloud-hopper-lab'
+```
 
-The recorded rollout completed and the in-pod health request returned ok. This check proves that a scheduled pod could pull and start the image and serve a request on its own loopback interface.
+**Either shell**
+
+```text
+kubectl create namespace "$NS"
+kubectl -n "$NS" run cloud-hopper-smoke --image="$IMAGE" --restart=Never --labels=app=cloud-hopper-smoke
+kubectl -n "$NS" wait --for=condition=Ready pod/cloud-hopper-smoke --timeout=180s
+kubectl -n "$NS" exec pod/cloud-hopper-smoke -- wget -qO- http://127.0.0.1/healthz
+```
+
+If the lab namespace already exists, skip its creation. Expect **ok** before continuing. If the Pod is Ready but NGINX is still starting, retry the health request. If it keeps failing, inspect the Pod events and container logs. Once the check succeeds, remove the temporary Pod.
+
+```text
+kubectl -n "$NS" delete pod cloud-hopper-smoke
+```
 
 ## 5. Extend the smoke test into a two-replica service
 
@@ -366,7 +375,18 @@ A Deployment declares the desired replicas and pod template. A Service provides 
 
 **Predict before you run:** If one replica fails readiness, what happens to that replica’s Service traffic? Check the EndpointSlices and pod conditions. Then compare port-forwarding to the test from inside the cluster. They exercise different paths. Two replicas alone do not establish a recovery target or guarantee placement across failure domains.
 
-The companion manifest defines a Deployment with two replicas, resource requests and limits, readiness and liveness probes, and a ClusterIP service. Use the verified digest in place of the image placeholder. If you already ran the imperative smoke test, the generated Deployment selector is app=cloud-hopper, which matches the supplied manifest.
+The companion manifest creates a Deployment with two replicas, one container named **web** per pod, readiness and liveness probes, and a ClusterIP Service. Substitute the verified image digest before applying it.
+
+**If you ran an earlier version of this lab**, check whether a Deployment named cloud-hopper already exists and which containers it defines.
+
+```text
+kubectl -n "$NS" get deployment cloud-hopper -o jsonpath='{.spec.template.spec.containers[*].name}'
+```
+
+A fresh run should report NotFound before applying the manifest. An existing **web** container by itself is compatible with the manifest. If the dedicated lab Deployment has only the legacy **cloud-hopper** container, remove that smoke-test Deployment before applying the manifest. This briefly interrupts any traffic to that Deployment. If both names appear, the old imperative Deployment and the new manifest were merged by container name. Both NGINX containers then try to bind port 80 in the same pod, leaving the Service with no ready endpoints.
+
+To repair an already merged Deployment in place, run **kubectl -n "$NS" edit deployment cloud-hopper**, remove only the container entry named **cloud-hopper** under spec.template.spec.containers, retain **web** and its probes, then save and close the editor. Check the rollout and confirm each game pod shows **1/1 Ready**. If an existing Service is still unreachable, check that its EndpointSlice has ready endpoints before investigating Azure networking.
+
 
 **Bash**
 
@@ -391,7 +411,42 @@ The companion manifest defines a Deployment with two replicas, resource requests
     kubectl -n "$NS" get endpointslices -l kubernetes.io/service-name=cloud-hopper
     kubectl -n "$NS" port-forward svc/cloud-hopper 8082:80
 
-In a second terminal on the same machine, run curl -fsS <http://127.0.0.1:8082/healthz> and open <http://127.0.0.1:8082/> in a browser. Expect two ready replicas, service endpoints, and a playable game. Port-forwarding verifies access through a tunnel to a backing pod. To check the Service DNS and routing from the cluster, also run kubectl -n "\$NS" exec deployment/cloud-hopper -- wget -qO- http://cloud-hopper/healthz. The independent live result for the two-replica manifest remains open. The verified result above was the imperative smoke test.
+### Play through a temporary tunnel to one AKS pod
+
+**What we are doing and why.** The game runs on an AKS pod in Azure. The ClusterIP Service is reachable inside the cluster. To check from your laptop that a pod can serve the game before you add public ingress, run a temporary port-forward. The local kubectl process listens on your laptop at 127.0.0.1:8082. It uses your authenticated Kubernetes API connection to forward traffic to port 80 on one pod selected by the Service.
+
+1. **Terminal 1 on your laptop.** The last command in the block above starts the tunnel. Wait for **Forwarding from 127.0.0.1:8082 -> 80** and leave that terminal running. If you deployed from Azure Cloud Shell or a remote terminal, open a local terminal on the machine running your browser. Set up kubectl for the same AKS cluster and verify its context, then start the tunnel there. Cloud Shell's loopback address belongs to Cloud Shell.
+
+   ```text
+   kubectl config current-context
+   kubectl -n cloud-hopper-lab port-forward svc/cloud-hopper 8082:80
+   ```
+
+2. **Terminal 2 on the same laptop.** Check the health endpoint while Terminal 1 is still running. Expect **ok**.
+
+   Bash:
+
+   ```bash
+   curl -fsS http://127.0.0.1:8082/healthz
+   ```
+
+   PowerShell on Windows:
+
+   ```powershell
+   curl.exe -fsS http://127.0.0.1:8082/healthz
+   ```
+
+3. **Browser on the same laptop.** Open [http://127.0.0.1:8082/](http://127.0.0.1:8082/) and play a round of Cloud Hopper. Press Ctrl+C in Terminal 1 when finished. If the selected pod restarts and the tunnel ends, run the port-forward again.
+
+**What this proves.** A health response and a playable game confirm that the selected pod serves both the health endpoint and the browser assets through the tunnel. Check the Deployment separately for two ready replicas and use EndpointSlices to inspect which pods are eligible for Service traffic. To check in-cluster DNS and the ClusterIP request path, run the following from either shell. One request exercises the Service path to a backing pod. The next section adds a public hostname for other players.
+
+```text
+kubectl -n cloud-hopper-lab exec deployment/cloud-hopper -- wget -qO- http://cloud-hopper/healthz
+```
+
+The repaired two-replica deployment rolled out successfully. Both public Service endpoints became Ready, and the lab public IP and DNS name returned HTTP 200 on the health route.
+
+[Kubernetes port-forward reference](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_port-forward/)
 
 ## Publish the AKS game on a public hostname
 
