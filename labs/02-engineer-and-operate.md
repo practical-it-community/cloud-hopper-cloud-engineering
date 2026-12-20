@@ -624,13 +624,13 @@ $GW_SUBNET_PREFIX = '<approved unused CIDR in the AKS VNet>'
 $GW_DNS_LABEL = '<unique regional public DNS label>'
 ```
 
-If reusing a precreated gateway subnet, set GW_SUBNET_NAME to its actual name. GW_SUBNET_PREFIX is only needed when creating the subnet.
+If reusing a precreated gateway subnet, set GW_SUBNET_NAME to its actual name. GW_SUBNET_PREFIX is only needed when creating the subnet. Verify that any reused subnet is dedicated to classic Application Gateway, has no conflicting delegation, and has enough free addresses. A subnet named `aks-appgateway` may already be delegated to a different service.
 
 **Either shell — inspect the address space and existing subnets**
 
 ```text
 az network vnet show -g "$VNET_RG" -n "$VNET_NAME" --query '{location:location,addressSpace:addressSpace.addressPrefixes}' -o json
-az network vnet subnet list -g "$VNET_RG" --vnet-name "$VNET_NAME" --query '[].{name:name,prefix:addressPrefix,prefixes:addressPrefixes}' -o json
+az network vnet subnet list -g "$VNET_RG" --vnet-name "$VNET_NAME" --query '[].{name:name,prefix:addressPrefix,prefixes:addressPrefixes,delegations:delegations[].serviceName}' -o json
 ```
 
 **Either shell — create the dedicated subnet if needed**
@@ -666,12 +666,14 @@ Continue only after the first value is the full resource ID of the dedicated gat
 
 ```text
 az network public-ip create -g "$ENGINEERING_RG" -n hopper-gw-ip -l "$REGION" --sku Standard --allocation-method Static --dns-name "$GW_DNS_LABEL"
-az network application-gateway create -g "$ENGINEERING_RG" -n hopper-gateway -l "$REGION" --sku Standard_v2 --capacity 1 --subnet "$GW_SUBNET_ID" --public-ip-address hopper-gw-ip --frontend-port 80 --http-settings-port 80 --http-settings-protocol Http --servers "$ILB_IP"
+az network application-gateway create -g "$ENGINEERING_RG" -n hopper-gateway -l "$REGION" --sku Standard_v2 --capacity 1 --subnet "$GW_SUBNET_ID" --public-ip-address hopper-gw-ip --frontend-port 80 --http-settings-port 80 --http-settings-protocol Http --servers "$ILB_IP" --priority 100
 az network application-gateway show-backend-health -g "$ENGINEERING_RG" -n hopper-gateway -o json
 az network public-ip show -g "$ENGINEERING_RG" -n hopper-gw-ip --query dnsSettings.fqdn -o tsv
 ```
 
-Wait for a Healthy backend, then open **http://GATEWAY-FQDN/** and **/healthz** in your browser. If the backend is unhealthy, check Service endpoints and subnet-to-backend reachability. The gateway's default probe checks the application at the backend over HTTP. If the internal Service is recreated and its IP changes, update the gateway backend pool or reserve an approved static private IP for the Service design. For public production traffic, bind a certificate for your own DNS name and add an HTTPS listener. The default Azure DNS name does not provision that certificate.
+Priority `100` gives the v2 routing rule an explicit evaluation order. If the CLI reports `The content for this response was already consumed`, check the Azure Activity Log for the gateway create operation to see the underlying error.
+
+Wait until provisioning reports `Succeeded` and backend health reports `Healthy`. Then use `curl --fail` in Bash or `curl.exe --fail` in PowerShell to request `/healthz` (expect `ok`) and `/` (expect HTTP 200). Open **http://GATEWAY-FQDN/** and **/healthz** in your browser. If the backend is unhealthy, check Service endpoints and subnet-to-backend reachability. The gateway's default probe checks the application at the backend over HTTP. If the internal Service is recreated and its IP changes, update the gateway backend pool or reserve an approved static private IP for the Service design. For public production traffic, bind a certificate for your own DNS name and add an HTTPS listener. The default Azure DNS name does not provision that certificate.
 
 ### Best fit for global delivery — Azure Front Door
 
@@ -682,6 +684,8 @@ Wait for a Healthy backend, then open **http://GATEWAY-FQDN/** and **/healthz** 
 **Trace the request.** Front Door terminates browser TLS, selects the route and origin group, and forwards over HTTP to the AKS public load balancer. Compare origin and edge results to isolate routing, health-probe, and propagation problems. The operator configures the global profile, and AKS manages the origin load balancer. The lab origin is still publicly reachable. Production needs HTTPS plus origin access controls or a supported private origin design.
 
 Use the public LoadBalancer Service from the Good path as the origin for this exercise. Deploy an Azure Front Door Standard profile, origin group, and route. Front Door provides the internet-resolvable HTTPS endpoint. The route redirects browser HTTP to HTTPS and forwards from the edge to the lab origin over HTTP. The HTTP-only hop and directly accessible origin make this a lab configuration. Use HTTPS to a certificate-valid origin and limit access to your Front Door instance for a production design. Where supported, Front Door Premium with Private Link to an internal load balancer via a Private Link Service removes the public origin requirement.
+
+Run `az afd endpoint list -h` before creating resources. If the command is unavailable, install the extension with `az extension add --name front-door` and retry. If the shell cannot install it, switch to a workstation with the command available. Verify `http://ORIGIN_FQDN/healthz` returns `ok` before creating the profile.
 
 **Bash**
 
@@ -704,11 +708,11 @@ az afd profile create -g "$ENGINEERING_RG" --profile-name hopper-edge --sku Stan
 az afd endpoint create -g "$ENGINEERING_RG" --profile-name hopper-edge --endpoint-name "$AFD_ENDPOINT" --enabled-state Enabled
 az afd origin-group create -g "$ENGINEERING_RG" --profile-name hopper-edge --origin-group-name hopper-origins --probe-request-type GET --probe-protocol Http --probe-path /healthz --probe-interval-in-seconds 30 --sample-size 4 --successful-samples-required 3 --additional-latency-in-milliseconds 50
 az afd origin create -g "$ENGINEERING_RG" --profile-name hopper-edge --origin-group-name hopper-origins --origin-name aks-origin --host-name "$ORIGIN_FQDN" --origin-host-header "$ORIGIN_FQDN" --http-port 80 --https-port 443 --priority 1 --weight 1000 --enabled-state Enabled
-az afd route create -g "$ENGINEERING_RG" --profile-name hopper-edge --endpoint-name "$AFD_ENDPOINT" --route-name hopper-route --origin-group hopper-origins --supported-protocols Http Https --forwarding-protocol HttpOnly --https-redirect Enabled --link-to-default-domain Enabled
+az afd route create -g "$ENGINEERING_RG" --profile-name hopper-edge --endpoint-name "$AFD_ENDPOINT" --route-name hopper-route --origin-group hopper-origins --patterns-to-match '/*' --supported-protocols Http Https --forwarding-protocol HttpOnly --https-redirect Enabled --link-to-default-domain Enabled
 az afd endpoint show -g "$ENGINEERING_RG" --profile-name hopper-edge --endpoint-name "$AFD_ENDPOINT" --query hostName -o tsv
 ```
 
-Allow time for deployment and global propagation. Visit **https://FRONT-DOOR-FQDN/** and **/healthz**. Verify that HTTP redirects to HTTPS, the game plays, and the page and assets load from the Front Door hostname. With a single origin, Front Door gives you an edge endpoint. Regional failover requires additional healthy origins and a test of the routing policy. For production with public origins, use origin-side network controls and validate the Front Door instance ID at a Layer 7 component that can inspect the header.
+Check that `hopper-route` is enabled, matches `/*`, and links to the default endpoint domain. ARM provisioning and edge rollout are separate milestones. If the origin returns `ok` while the edge serves a Front Door 404, first check the endpoint hostname, route association, and deployment status. Allow time for global propagation and retry before recreating resources. A 502 or 503 warrants checking origin health, host header, and forwarding protocol. Visit **https://FRONT-DOOR-FQDN/** and **/healthz**. Verify that HTTP redirects to HTTPS, the game plays, and the page and assets load from the Front Door hostname. With a single origin, Front Door gives you an edge endpoint. Regional failover requires additional healthy origins and a test of the routing policy. For production with public origins, use origin-side network controls and validate the Front Door instance ID at a Layer 7 component that can inspect the header.
 
 ### Verify and clean up
 
