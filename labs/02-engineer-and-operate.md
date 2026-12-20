@@ -581,23 +581,86 @@ kubectl apply -f cloud-hopper-internal.yaml
 kubectl -n cloud-hopper-lab get svc cloud-hopper-internal -w
 ```
 
-Stop watching after the private frontend IP appears. Use an approved, empty, dedicated Application Gateway subnet in the same VNet as the AKS internal load balancer for this exercise. Reserve suitable address space, commonly /24 for v2, and follow your networking and routing policy. If using an AKS-created network, confirm you are allowed to add a subnet. The subnet must be different from the AKS node subnet. Obtain its full resource ID from Azure Portal. The gateway Public IP and gateway must use the same region. Set the three placeholders below before running the Azure commands.
+#### 1. Identify the private backend IP
+
+When the **cloud-hopper-internal** Service gets an address, press Ctrl+C to exit the watch. Kubernetes calls this column **EXTERNAL-IP** even for an internal load balancer. Because the Service has the internal load balancer annotation, this address is private. AKS allocates it when you apply the manifest. Use it as the Application Gateway backend. Leave it assigned to the Service.
+
+```text
+kubectl -n cloud-hopper-lab get svc cloud-hopper-internal -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+```
+
+If the output is empty, wait for the IP or inspect kubectl describe svc -n cloud-hopper-lab cloud-hopper-internal before proceeding.
+
+#### 2. Reuse the AKS VNet and create a dedicated gateway subnet
+
+The lab **reuses the VNet that contains the AKS internal load balancer**. It **creates a new subnet in that VNet** for Application Gateway. If your network team already reserved an empty dedicated Application Gateway subnet in that VNet, reuse it and skip subnet creation. The existing AKS node subnet stays in use by AKS.
+
+Use the cluster's node pool subnet to identify the VNet and the resource group that owns it. With this lab's default AKS-created networking, start in the managed node resource group shown below. With a bring-your-own VNet, use the group that owns the VNet.
+
+```text
+az aks show -g "$ENGINEERING_RG" -n "$AKS" --query nodeResourceGroup -o tsv
+az aks nodepool list -g "$ENGINEERING_RG" --cluster-name "$AKS" --query '[].{pool:name,subnet:vnetSubnetId}' -o table
+```
+
+If the subnet column is empty on an AKS-managed network, open the managed node resource group in Azure Portal and inspect the AKS VNet. Confirm the AKS node subnet there. In the usual single-subnet lab layout, the internal Service is placed on the cluster's default subnet. The Application Gateway goes in a separate subnet in the same VNet. Request an approved, unused CIDR inside the VNet address space, with no overlap with any existing subnet. Microsoft recommends a /24 for Application Gateway v2 to allow room for scaling. If the VNet lacks sufficient space or Azure Policy blocks adding a subnet, stop here and use the public load balancer path until your lab network is approved.
 
 **Bash**
 
 ```bash
-GW_SUBNET_ID='<dedicated Application Gateway subnet resource ID>'
-ILB_IP='<internal Service frontend IP>'
-GW_DNS_LABEL='<unique regional DNS label>'
+VNET_RG='<resource group that owns the AKS VNet>'
+VNET_NAME='<existing AKS VNet name>'
+GW_SUBNET_NAME='appgw-lab-subnet'
+GW_SUBNET_PREFIX='<approved unused CIDR in the AKS VNet>'
+GW_DNS_LABEL='<unique regional public DNS label>'
 ```
 
 **PowerShell**
 
 ```powershell
-$GW_SUBNET_ID = '<dedicated Application Gateway subnet resource ID>'
-$ILB_IP = '<internal Service frontend IP>'
-$GW_DNS_LABEL = '<unique regional DNS label>'
+$VNET_RG = '<resource group that owns the AKS VNet>'
+$VNET_NAME = '<existing AKS VNet name>'
+$GW_SUBNET_NAME = 'appgw-lab-subnet'
+$GW_SUBNET_PREFIX = '<approved unused CIDR in the AKS VNet>'
+$GW_DNS_LABEL = '<unique regional public DNS label>'
 ```
+
+If reusing a precreated gateway subnet, set GW_SUBNET_NAME to its actual name. GW_SUBNET_PREFIX is only needed when creating the subnet.
+
+**Either shell — inspect the address space and existing subnets**
+
+```text
+az network vnet show -g "$VNET_RG" -n "$VNET_NAME" --query '{location:location,addressSpace:addressSpace.addressPrefixes}' -o json
+az network vnet subnet list -g "$VNET_RG" --vnet-name "$VNET_NAME" --query '[].{name:name,prefix:addressPrefix,prefixes:addressPrefixes}' -o json
+```
+
+**Either shell — create the dedicated subnet if needed**
+
+```text
+az network vnet subnet create -g "$VNET_RG" --vnet-name "$VNET_NAME" -n "$GW_SUBNET_NAME" --address-prefixes "$GW_SUBNET_PREFIX"
+```
+
+#### 3. Resolve the inputs and create the gateway frontend
+
+Resolve GW_SUBNET_ID from the subnet you just created or selected. Resolve ILB_IP from the Kubernetes Service. Both are outputs of existing resources by this point. The next Azure commands create a **new** Standard public IP named **hopper-gw-ip** and a **new** Application Gateway named **hopper-gateway** in the Engineering resource group. Azure assigns the public IP address and publishes its DNS name. The gateway uses that public IP for the listener and the separate ILB_IP for its backend. Keep REGION aligned with the VNet's Azure region.
+
+**Bash**
+
+```bash
+GW_SUBNET_ID=$(az network vnet subnet show -g "$VNET_RG" --vnet-name "$VNET_NAME" -n "$GW_SUBNET_NAME" --query id -o tsv)
+ILB_IP=$(kubectl -n cloud-hopper-lab get svc cloud-hopper-internal -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+printf 'Gateway subnet: %s\nPrivate backend: %s\n' "$GW_SUBNET_ID" "$ILB_IP"
+```
+
+**PowerShell**
+
+```powershell
+$GW_SUBNET_ID = az network vnet subnet show -g "$VNET_RG" --vnet-name "$VNET_NAME" -n "$GW_SUBNET_NAME" --query id -o tsv
+$ILB_IP = kubectl -n cloud-hopper-lab get svc cloud-hopper-internal -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+"Gateway subnet: $GW_SUBNET_ID"
+"Private backend: $ILB_IP"
+```
+
+Continue only after the first value is the full resource ID of the dedicated gateway subnet and the second is the private frontend IP of cloud-hopper-internal. Confirm your lab identity can create the gateway and public IP and attach the selected subnet.
 
 **Either shell**
 
